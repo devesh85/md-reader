@@ -1,0 +1,163 @@
+/* The look of a document: GitHub's, following the Mac's light or dark mode. */
+
+:root {
+  color-scheme: light dark;
+  --page: #ffffff;
+  --text: #1f2328;
+  --muted: #59636e;
+  --line: #d1d9e0;
+  --link: #0969da;
+  --shade: #f6f8fa;
+  --code: #818b981f;
+  --note: #0969da;
+  --tip: #1a7f37;
+  --important: #8250df;
+  --warning: #9a6700;
+  --caution: #cf222e;
+  --keyword: #cf222e;
+  --string: #0a3069;
+  --constant: #0550ae;
+  --function: #6639ba;
+  --type: #953800;
+  --tag: #116329;
+  --added: #dafbe1;
+  --removed: #ffebe9;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #0d1117;
+    --text: #f0f6fc;
+    --muted: #9198a1;
+    --line: #3d444d;
+    --link: #4493f8;
+    --shade: #151b23;
+    --code: #656c7633;
+    --note: #4493f8;
+    --tip: #3fb950;
+    --important: #ab7df8;
+    --warning: #d29922;
+    --caution: #f85149;
+    --keyword: #ff7b72;
+    --string: #a5d6ff;
+    --constant: #79c0ff;
+    --function: #d2a8ff;
+    --type: #ffa657;
+    --tag: #7ee787;
+    --added: #033a16;
+    --removed: #67060c;
+  }
+}
+
+body {
+  margin: 0;
+  background: var(--page);
+  color: var(--text);
+  font: 16px/1.5 -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+  overflow-wrap: break-word;
+}
+
+main {
+  box-sizing: border-box;
+  max-width: 1000px;
+  margin: 0 auto;
+  padding: 32px 40px 64px;
+}
+
+main > :first-child { margin-top: 0; }
+
+/* Text */
+
+p, ul, ol, dl, blockquote, table, pre, details, .markdown-alert { margin: 0 0 16px; }
+
+h1, h2, h3, h4, h5, h6 { margin: 24px 0 16px; font-weight: 600; line-height: 1.25; }
+h1 { font-size: 2em; }
+h2 { font-size: 1.5em; }
+h3 { font-size: 1.25em; }
+h4 { font-size: 1em; }
+h5 { font-size: .875em; }
+h6 { font-size: .85em; color: var(--muted); }
+h1, h2 { padding-bottom: .3em; border-bottom: 1px solid var(--line); }
+
+a { color: var(--link); text-underline-offset: .2em; }
+a:not([href]) { color: inherit; text-decoration: none; }
+
+strong, b { font-weight: 600; }
+sub, sup { font-size: 75%; line-height: 0; }
+mark { background: #fff8c5; color: #1f2328; }
+
+hr { height: .25em; margin: 24px 0; border: 0; background: var(--line); }
+
+blockquote { padding: 0 1em; border-left: .25em solid var(--line); color: var(--muted); }
+blockquote > :last-child, .markdown-alert > :last-child, li > :last-child { margin-bottom: 0; }
+
+img { max-width: 100%; height: auto; }
+
+/* Lists */
+
+ul, ol { padding-left: 2em; }
+li + li { margin-top: .25em; }
+li > p { margin-top: 16px; }
+li > p:first-child { margin-top: 0; }
+li > ul, li > ol { margin: 0; }
+.task-list-item { list-style: none; }
+.task-list-item-checkbox { margin: 0 .2em .25em -1.4em; vertical-align: middle; }
+
+/* Code */
+
+code, pre, kbd, samp, tt { font-family: ui-monospace, "SF Mono", Menlo, monospace; }
+code, samp, tt { padding: .2em .4em; border-radius: 6px; background: var(--code); font-size: 85%; }
+pre { padding: 16px; border-radius: 6px; background: var(--shade); font-size: 85%; line-height: 1.45; overflow: auto; }
+pre code { padding: 0; background: none; font-size: 100%; }
+kbd {
+  padding: 3px 5px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--shade);
+  box-shadow: inset 0 -1px 0 var(--line);
+  font-size: 11px;
+}
+
+/* Tables: as wide as their text, and scrolling sideways if that is too wide. */
+
+table { display: block; width: max-content; max-width: 100%; overflow: auto; border-collapse: collapse; }
+th, td { padding: 6px 13px; border: 1px solid var(--line); }
+th { font-weight: 600; }
+tr:nth-child(2n) { background: var(--shade); }
+
+/* Notes: footnotes, alerts, collapsed sections */
+
+.footnotes { margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--line); color: var(--muted); font-size: .85em; }
+.footnote-ref a::before { content: "["; }
+.footnote-ref a::after { content: "]"; }
+.footnote-ref a, .footnote-backref { text-decoration: none; }
+
+.markdown-alert { padding: .5em 1em; border-left: .25em solid var(--kind); }
+.markdown-alert-title { margin-bottom: 8px; color: var(--kind); font-weight: 500; }
+.markdown-alert-note { --kind: var(--note); }
+.markdown-alert-tip { --kind: var(--tip); }
+.markdown-alert-important { --kind: var(--important); }
+.markdown-alert-warning { --kind: var(--warning); }
+.markdown-alert-caution { --kind: var(--caution); }
+
+summary { cursor: default; }
+
+/* Colours in code. The hl- classes are the parts of Sublime Text's scopes. */
+
+.hl-comment { color: var(--muted); }
+.hl-keyword, .hl-storage { color: var(--keyword); }
+.hl-keyword.hl-operator { color: inherit; }
+.hl-constant, .hl-support.hl-constant, .hl-entity.hl-attribute-name { color: var(--constant); }
+.hl-string { color: var(--string); }
+.hl-variable.hl-function, .hl-entity.hl-name.hl-function, .hl-support.hl-function, .hl-support.hl-macro { color: var(--function); }
+.hl-entity.hl-name.hl-type, .hl-entity.hl-name.hl-class, .hl-entity.hl-name.hl-struct, .hl-entity.hl-name.hl-enum,
+.hl-entity.hl-name.hl-trait, .hl-entity.hl-name.hl-impl, .hl-support.hl-type, .hl-support.hl-class { color: var(--type); }
+.hl-entity.hl-name.hl-tag { color: var(--tag); }
+.hl-markup.hl-inserted { background: var(--added); }
+.hl-markup.hl-deleted { background: var(--removed); }
+.hl-meta.hl-diff.hl-range { color: var(--function); }
+
+/* Pages of the app's own: a new tab, or why a file cannot be shown */
+
+.message { padding-top: 26vh; color: var(--muted); text-align: center; }
+.message h1 { border: 0; padding: 0; font-size: 1.5em; color: var(--text); }

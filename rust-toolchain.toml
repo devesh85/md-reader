@@ -1,0 +1,7 @@
+# The compiler this project is built with. Rust 1.88 and older cannot link against
+# the macOS 27.2 SDK.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy", "rust-src"]
+targets = ["aarch64-apple-darwin"]

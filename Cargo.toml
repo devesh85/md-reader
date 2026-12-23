@@ -1,0 +1,96 @@
+[package]
+name = "devesh-md-reader"
+description = "A tabbed, read-only Markdown viewer for macOS"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+# Only src/mac.rs and src/mac/ may contain unsafe code: the calls into AppKit
+# and WebKit.
+[lints.rust]
+unsafe_code = "deny"
+
+[dependencies]
+# Markdown to HTML, GitHub's flavour.
+comrak = { version = "1.4", default-features = false, features = ["shortcodes"] }
+# Colours for code blocks; two-face adds the languages syntect lacks (TOML,
+# TypeScript, Dockerfile and more).
+syntect = { version = "5.3", default-features = false, features = ["parsing", "html", "regex-fancy"] }
+two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
+percent-encoding = "2.3"
+# AppKit and WebKit. Only the parts named here are compiled.
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSEvent",
+    "NSGraphics",
+    "NSMenu",
+    "NSMenuItem",
+    "NSOpenPanel",
+    "NSPanel",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSSavePanel",
+    "NSScreen",
+    "NSView",
+    "NSWindow",
+    "NSWindowRestoration",
+    "NSWindowTab",
+    "NSWindowTabGroup",
+    "NSWorkspace",
+    "objc2-core-foundation",
+    "objc2-uniform-type-identifiers",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSData",
+    "NSDictionary",
+    "NSEnumerator",
+    "NSError",
+    "NSGeometry",
+    "NSNotification",
+    "NSObject",
+    "NSString",
+    "NSURL",
+    "NSURLRequest",
+    "NSURLResponse",
+    "objc2-core-foundation",
+] }
+objc2-uniform-type-identifiers = { version = "0.3", default-features = false, features = ["std", "UTType"] }
+objc2-web-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "WKFrameInfo",
+    "WKNavigation",
+    "WKNavigationAction",
+    "WKNavigationDelegate",
+    "WKUIDelegate",
+    "WKURLSchemeHandler",
+    "WKURLSchemeTask",
+    "WKWebView",
+    "WKWebViewConfiguration",
+    "WKWebpagePreferences",
+    "WKWebsiteDataStore",
+    "WKWindowFeatures",
+    "block2",
+    "objc2-app-kit",
+    "objc2-core-foundation",
+] }
+
+[dev-dependencies]
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSGraphicsContext"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSRunLoop", "NSTimer", "block2"] }
+
+# Opens windows, so it runs only when asked for: cargo test --test window
+[[test]]
+name = "window"
+harness = false
+test = false
+
+# Keeps a plain `cargo run` fast: without this, colouring code takes ten times
+# as long as in a release build.
+[profile.dev.package."*"]
+opt-level = 3
