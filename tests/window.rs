@@ -3,14 +3,15 @@
 //!
 //!     cargo test --test window
 //!
-//! Its windows appear for a few seconds, so a plain `cargo test` leaves it out.
-//! The app only seems to be the active one (see `is_active`), so this also runs
-//! while the screen is locked. Not covered: that the app comes to the front when
-//! it starts, the Open button of the panel, and Copy, which would replace what is
+//! It needs a Mac with someone signed in, so a plain `cargo test` leaves it out.
+//! The app only seems to be the active one (see `is_active`) and its windows are
+//! see-through, so this runs behind whatever you are doing, and also while the
+//! screen is locked. Not covered: that the app comes to the front when it starts,
+//! the Open button of the panel, and Copy in a page, which would replace what is
 //! on the clipboard.
 #![allow(unsafe_code)]
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -24,19 +25,25 @@ use std::time::{Duration, Instant};
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, NSObjectProtocol, Sel};
-use objc2::{ClassType, MainThreadMarker, MainThreadOnly, Message, class, msg_send, sel};
+use objc2::{
+    ClassType, DowncastTarget, MainThreadMarker, MainThreadOnly, Message, class, msg_send, sel,
+};
 use objc2_app_kit::{
-    NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSMenu, NSMenuDelegate,
-    NSModalResponse, NSModalResponseOK, NSOpenPanel, NSView, NSWindow, NSWorkspace,
+    NSApplication, NSApplicationActivationPolicy, NSButton, NSEvent, NSEventMask,
+    NSEventModifierFlags, NSEventType, NSMenu, NSMenuDelegate, NSModalResponse, NSModalResponseOK,
+    NSOpenPanel, NSPasteboard, NSPasteboardTypeString, NSSearchField, NSTextField, NSTextView,
+    NSView, NSWindow, NSWorkspace,
 };
 use objc2_foundation::{
-    NSArray, NSError, NSPoint, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer, NSURL,
+    NSArray, NSDefaultRunLoopMode, NSError, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes,
+    NSString, NSTimer, NSURL,
 };
 use objc2_web_kit::WKWebView;
 
 const COMMAND: NSEventModifierFlags = NSEventModifierFlags::Command;
 const CONTROL: NSEventModifierFlags = NSEventModifierFlags::Control;
 const SHIFT: NSEventModifierFlags = NSEventModifierFlags::Shift;
+const NOTHING: NSEventModifierFlags = NSEventModifierFlags::empty();
 
 /// The environment variable that tells the app's process where the documents are.
 const FOLDER: &str = "WINDOW_TEST_FOLDER";
@@ -77,7 +84,7 @@ const STEPS: &[Step] = &[
             // only once it has taken over from another.
             s.windows()[1].makeKeyAndOrderFront(None);
             s.windows()[0].makeKeyAndOrderFront(None);
-            s.keys(NSEventModifierFlags::empty(), " ", 49);
+            s.keys(NOTHING, " ", 49);
         },
         |s| s.page("scrollY > 100") == "true",
     ),
@@ -89,10 +96,16 @@ const STEPS: &[Step] = &[
     (
         "⌘R shows the file as it is now, at the same place",
         |s| {
-            let path = s.folder.join("start.md");
-            let text = fs::read_to_string(&path).unwrap();
-            fs::write(path, text.replace("# Start", "# Changed")).unwrap();
+            s.edit("start.md", "# Start", "# Edited");
             s.keys(COMMAND, "r", 15);
+        },
+        |s| s.page("document.querySelector('h1').innerText + (scrollY > 500)") == "Editedtrue",
+    ),
+    (
+        "and so does File > Reload",
+        |s| {
+            s.edit("start.md", "# Edited", "# Changed");
+            s.choose("File", "Reload");
         },
         |s| s.page("document.querySelector('h1').innerText + (scrollY > 500)") == "Changedtrue",
     ),
@@ -175,9 +188,9 @@ const STEPS: &[Step] = &[
         |s| s.zooms().iter().all(|zoom| *zoom == 1.0),
     ),
     (
-        "every menu item is answered by something, and none is for editing",
+        "every menu item is answered by something, and the Edit menu has only ours",
         |_| {},
-        |s| s.dead_menu_items().is_empty() && s.menu("Edit").numberOfItems() == 2,
+        |s| s.dead_menu_items().is_empty() && s.menu("Edit").numberOfItems() == 8,
     ),
     (
         "⌃⇥ shows the next tab, and after the last one the first",
@@ -290,6 +303,220 @@ const STEPS: &[Step] = &[
         |s| s.press_plus(),
         |s| s.titles() == ["other #1.md", "New Tab"] && s.front_title() == "New Tab",
     ),
+    (
+        "⌘F opens the find bar, with the cursor in it",
+        |s| {
+            s.pick(&["find.md"]);
+            s.keys(COMMAND, "f", 3);
+        },
+        |s| {
+            s.titles() == ["other #1.md", "find.md"]
+                && s.page("document.querySelector('h1').innerText") == "Look for it"
+                && s.bar() == ("".into(), "".into())
+                && s.types_in_bar()
+        },
+    ),
+    (
+        "typing marks every match and counts them, whatever their case or style",
+        |s| s.type_text("banana"),
+        |s| s.bar() == ("banana".into(), "1 of 3".into()) && s.marks() == "3 banana true",
+    ),
+    (
+        "macOS does not correct what is typed",
+        |_| {},
+        |s| {
+            let editor = s.field().and_then(|field| field.currentEditor());
+            let editor = editor.unwrap().downcast::<NSTextView>().unwrap();
+            !editor.isAutomaticSpellingCorrectionEnabled()
+                && !editor.isAutomaticTextReplacementEnabled()
+        },
+    ),
+    (
+        "Return goes to the next match",
+        |s| s.keys(NOTHING, "\r", 36),
+        |s| s.bar().1 == "2 of 3" && s.marks() == "3 Banana true",
+    ),
+    (
+        "a match in a closed section opens it and scrolls there",
+        |s| s.keys(NOTHING, "\r", 36),
+        |s| {
+            s.bar().1 == "3 of 3"
+                && s.marks() == "3 banana true"
+                && s.page("document.querySelector('details').open && scrollY > 500") == "true"
+        },
+    ),
+    (
+        "after the last match comes the first",
+        |s| s.keys(NOTHING, "\r", 36),
+        |s| {
+            s.bar().1 == "1 of 3"
+                && s.marks() == "3 banana true"
+                && s.page("scrollY < 500") == "true"
+        },
+    ),
+    (
+        "⇧Return goes back",
+        |s| s.keys(SHIFT, "\r", 36),
+        |s| s.bar().1 == "3 of 3",
+    ),
+    (
+        "⌘G goes to the next match also from the page, and leaves the cursor there",
+        |s| {
+            s.focus_page();
+            s.keys(COMMAND, "g", 5);
+            s.keys(COMMAND, "g", 5);
+        },
+        |s| s.bar().1 == "2 of 3" && s.page_has_keys(),
+    ),
+    (
+        "⇧⌘G goes back",
+        |s| s.keys(COMMAND | SHIFT, "G", 5),
+        |s| s.bar().1 == "1 of 3" && s.page_has_keys(),
+    ),
+    (
+        "with the cursor in the bar, ⌘R still reloads the page, and marks it anew",
+        |s| {
+            s.edit("find.md", "# Look", "# Banana, look");
+            s.keys(COMMAND, "f", 3);
+            s.keys(COMMAND, "r", 15);
+        },
+        |s| s.types_in_bar() && s.bar().1 == "4 found" && s.marks().starts_with("4 "),
+    ),
+    (
+        "then Return goes to the first match from here on",
+        |s| s.keys(NOTHING, "\r", 36),
+        |s| s.bar().1 == "1 of 4" && s.marks() == "4 Banana true",
+    ),
+    (
+        "the arrows in the bar go forward",
+        |s| {
+            s.click_button("Next match");
+            s.click_button("Next match");
+        },
+        |s| s.bar().1 == "3 of 4" && s.types_in_bar(),
+    ),
+    (
+        "and back",
+        |s| s.click_button("Previous match"),
+        |s| s.bar().1 == "2 of 4" && s.types_in_bar(),
+    ),
+    (
+        "the ⊗ in the field clears the search",
+        |s| {
+            let field = s.field().unwrap();
+            s.click_in(&field, field.cancelButtonBounds());
+        },
+        |s| s.bar() == ("".into(), "".into()) && s.marks().starts_with("0 "),
+    ),
+    (
+        "every menu item is also answered while the cursor is in the bar",
+        |_| {},
+        |s| s.types_in_bar() && s.dead_menu_items().is_empty(),
+    ),
+    (
+        "typing something else starts anew",
+        |s| {
+            s.keys(COMMAND, "f", 3);
+            s.type_text("xyz");
+        },
+        |s| s.bar() == ("xyz".into(), "Not found".into()) && s.marks().starts_with("0 "),
+    ),
+    (
+        "⌘A and ⌘V replace what is in the bar",
+        |s| {
+            let clipboard = NSPasteboard::generalPasteboard();
+            clipboard.clearContents();
+            let creme = NSString::from_str("creme");
+            assert!(clipboard.setString_forType(&creme, unsafe { NSPasteboardTypeString }));
+            s.keys(COMMAND, "a", 0);
+            s.keys(COMMAND, "v", 9);
+        },
+        |s| s.bar() == ("creme".into(), "1 of 1".into()) && s.marks() == "1 Crème true",
+    ),
+    (
+        "Esc closes the bar, selects the match and gives the keys back to the page",
+        |s| s.keys(NOTHING, "\u{1b}", 53),
+        |s| {
+            !s.has_bar()
+                && s.page("getSelection().toString() + CSS.highlights.size") == "Crème0"
+                && s.page_has_keys()
+        },
+    ),
+    (
+        "every tab has a bar of its own, which starts with the last search",
+        |s| {
+            s.keys(COMMAND, "f", 3);
+            s.keys(CONTROL, "\t", 48);
+        },
+        |s| s.front_title() == "other #1.md" && !s.has_bar(),
+    ),
+    (
+        "⌘G opens it, too",
+        |s| s.keys(COMMAND, "g", 5),
+        |s| s.bar() == ("creme".into(), "Not found".into()) && s.types_in_bar(),
+    ),
+    (
+        "Esc closes it also while the page has the cursor",
+        |s| {
+            s.focus_page();
+            s.keys(NOTHING, "\u{1b}", 53);
+        },
+        |s| !s.has_bar(),
+    ),
+    (
+        "the bar of the first tab is still open",
+        |s| s.keys(CONTROL, "\t", 48),
+        |s| s.front_title() == "find.md" && s.bar() == ("creme".into(), "1 found".into()),
+    ),
+    (
+        "Done closes it",
+        |s| s.click_button("Done"),
+        |s| !s.has_bar() && s.page_has_keys() && s.page("CSS.highlights.size") == "0",
+    ),
+    (
+        "Open Recent lists the files shown so far, the last one first",
+        |_| {},
+        |s| {
+            let mut files = s.recent_files();
+            if let Some((_, others)) = files.split_first_mut() {
+                others.sort();
+            }
+            files
+                == [
+                    "find.md",
+                    "README.md — one",
+                    "README.md — two",
+                    "fourth.md",
+                    "other #1.md",
+                    "start.md",
+                    "third.md",
+                ]
+        },
+    ),
+    (
+        "choosing one opens it in a tab",
+        |s| s.choose_recent("README.md — two"),
+        |s| {
+            s.front_title() == "README.md"
+                && s.page("document.querySelector('h1').innerText") == "Two"
+                && s.recent_files()[..2] == ["README.md — two", "find.md"]
+        },
+    ),
+    (
+        "a file that is gone is left out",
+        |s| fs::remove_file(s.folder.join("one/README.md")).unwrap(),
+        |s| s.recent_files().len() == 6 && s.recent_files()[0] == "README.md",
+    ),
+    (
+        "Clear Menu empties the list",
+        |s| s.choose_recent("Clear Menu"),
+        |s| s.recent_files().is_empty(),
+    ),
+    (
+        "and the next file starts a new one",
+        |s| s.pick(&["one/third.md"]),
+        |s| s.recent_files() == ["third.md"],
+    ),
 ];
 
 thread_local! {
@@ -298,6 +525,9 @@ thread_local! {
     static ACTIVE: Cell<bool> = const { Cell::new(true) };
     /// What the browser and Finder were asked to show.
     static HANDED_OVER: RefCell<Vec<String>> = RefCell::default();
+    /// What shows a window.
+    static SHOW: OnceCell<Imp> = const { OnceCell::new() };
+    static CLIPBOARD: OnceCell<Retained<NSPasteboard>> = const { OnceCell::new() };
 }
 
 /// These two stand in for a person who picks files in the Open panel. macOS lets
@@ -364,11 +594,35 @@ extern "C-unwind" fn is_main_window(window: &NSWindow, _: Sel) -> Bool {
     Bool::new(main_window(&app).is_some_and(|main| &*main == window))
 }
 
-/// Puts one of the functions above in the place of a method.
-fn stand_in(class: &AnyClass, method: Sel, function: *const ()) {
+/// These three keep the app from getting in the way of whoever uses the Mac.
+extern "C-unwind" fn stay_behind(_: &NSApplication, _: Sel, _: Bool) {}
+
+extern "C-unwind" fn keep_policy(_: &NSApplication, _: Sel, _: isize) -> Bool {
+    Bool::YES
+}
+
+extern "C-unwind" fn show_unseen(window: &NSWindow, sel: Sel, sender: *mut AnyObject) {
+    window.setAlphaValue(0.0);
+    window.setIgnoresMouseEvents(true);
+    type Show = extern "C-unwind" fn(&NSWindow, Sel, *mut AnyObject);
+    let show = SHOW.with(|show| *show.get().unwrap());
+    // SAFETY: the method that this function replaces.
+    unsafe { std::mem::transmute::<Imp, Show>(show)(window, sel, sender) };
+}
+
+/// Stands in for the clipboard, so that the real one keeps what is on it.
+extern "C-unwind" fn clipboard(_: &AnyClass, _: Sel) -> *mut NSPasteboard {
+    CLIPBOARD.with(|clipboard| {
+        let clipboard = clipboard.get_or_init(NSPasteboard::pasteboardWithUniqueName);
+        Retained::autorelease_return(clipboard.clone())
+    })
+}
+
+/// Puts one of the functions above in the place of a method, and gives the method.
+fn stand_in(class: &AnyClass, method: Sel, function: *const ()) -> Imp {
     let method = class.instance_method(method).unwrap();
     // SAFETY: the function takes and returns what the method does.
-    unsafe { method.set_implementation(std::mem::transmute::<*const (), Imp>(function)) };
+    unsafe { method.set_implementation(std::mem::transmute::<*const (), Imp>(function)) }
 }
 
 /// Grows as long as the app is not stuck.
@@ -386,6 +640,14 @@ struct Stage {
 impl Stage {
     fn app(&self) -> Retained<NSApplication> {
         NSApplication::sharedApplication(self.mtm)
+    }
+
+    /// Changes a file on the disk, as an editor does.
+    fn edit(&self, file: &str, old: &str, new: &str) {
+        let path = self.folder.join(file);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains(old), "no {old} in {file}");
+        fs::write(path, text.replace(old, new)).unwrap();
     }
 
     /// The windows behind the tabs, in the tab bar's order.
@@ -438,19 +700,10 @@ impl Stage {
         self.choose("File", "Open…");
     }
 
-    /// The menu items that would always be grey. AppKit asks these same objects.
+    /// The menu items that would always be grey, because nothing answers them.
     fn dead_menu_items(&self) -> Vec<String> {
         let app = self.app();
-        let answers = |action: Sel| {
-            let mut next = self.front().firstResponder();
-            while let Some(responder) = next {
-                if responder.respondsToSelector(action) {
-                    return true;
-                }
-                next = unsafe { responder.nextResponder() };
-            }
-            app.respondsToSelector(action) || app.delegate().unwrap().respondsToSelector(action)
-        };
+        let answers = |action: Sel| unsafe { app.targetForAction(action) }.is_some();
         let menus = app.mainMenu().unwrap().itemArray();
         let items = menus
             .iter()
@@ -461,6 +714,106 @@ impl Stage {
             })
             .map(|item| item.title().to_string())
             .collect()
+    }
+
+    /// The search field in the tab in front, if its find bar is open.
+    fn field(&self) -> Option<Retained<NSSearchField>> {
+        let content = self.front().contentView()?;
+        let field: Retained<NSSearchField> = find(&content)?;
+        (!field.isHiddenOrHasHiddenAncestor()).then_some(field)
+    }
+
+    fn has_bar(&self) -> bool {
+        self.field().is_some()
+    }
+
+    /// What the find bar has in its field, and what it says about it.
+    fn bar(&self) -> (String, String) {
+        let Some(field) = self.field() else {
+            return ("no bar".into(), "no bar".into());
+        };
+        let bar = unsafe { field.superview() }.unwrap();
+        let count = bar
+            .subviews()
+            .iter()
+            .filter(|view| view.downcast_ref::<NSSearchField>().is_none())
+            .find_map(|view| view.downcast::<NSTextField>().ok())
+            .unwrap();
+        (
+            field.stringValue().to_string(),
+            count.stringValue().to_string(),
+        )
+    }
+
+    /// Puts the cursor into the page, as a click there does.
+    fn focus_page(&self) {
+        let page = web(&self.front()).unwrap();
+        assert!(self.front().makeFirstResponder(Some(&page)));
+    }
+
+    fn page_has_keys(&self) -> bool {
+        let responder = self.front().firstResponder();
+        responder.is_some_and(|responder| responder.downcast_ref::<WKWebView>().is_some())
+    }
+
+    fn types_in_bar(&self) -> bool {
+        self.field()
+            .is_some_and(|field| field.currentEditor().is_some())
+    }
+
+    /// How many matches are marked, the current one, and whether it is in view.
+    fn marks(&self) -> String {
+        self.page(
+            "(() => {
+                const [found, current] = ['found', 'current'].map(name => CSS.highlights.get(name));
+                const match = [...current][0], text = match?.toString();
+                const { top, bottom } = match?.getBoundingClientRect() ?? {};
+                return found.size + ' ' + text + ' ' + (top >= 0 && bottom <= innerHeight);
+            })()",
+        )
+    }
+
+    fn type_text(&self, text: &str) {
+        for letter in text.chars() {
+            let keys = [
+                ('a', 0),
+                ('b', 11),
+                ('n', 45),
+                ('x', 7),
+                ('y', 16),
+                ('z', 6),
+            ];
+            let (_, key) = keys.iter().find(|(known, _)| *known == letter).unwrap();
+            self.keys(NOTHING, &letter.to_string(), *key);
+        }
+    }
+
+    fn recent_menu(&self) -> Retained<NSMenu> {
+        let title = NSString::from_str("Open Recent");
+        let menu = self.menu("File").itemWithTitle(&title).unwrap();
+        let menu = menu.submenu().unwrap();
+        menu.delegate().unwrap().menuNeedsUpdate(&menu);
+        menu
+    }
+
+    fn recent_files(&self) -> Vec<String> {
+        let items = self.recent_menu().itemArray().to_vec();
+        let (clear, files) = items.split_last().unwrap();
+        assert_eq!(clear.title().to_string(), "Clear Menu");
+        assert_eq!(clear.isEnabled(), !files.is_empty());
+        let lines = files.iter().filter(|item| item.isSeparatorItem()).count();
+        assert_eq!(lines, usize::from(!files.is_empty()));
+        files[..files.len() - lines]
+            .iter()
+            .map(|item| item.title().to_string())
+            .collect()
+    }
+
+    fn choose_recent(&self, title: &str) {
+        let menu = self.recent_menu();
+        let index = menu.indexOfItemWithTitle(&NSString::from_str(title));
+        assert!(index >= 0, "no recent file {title}");
+        menu.performActionForItemAtIndex(index);
     }
 
     /// The answer of the page in front to a script, empty until it arrives.
@@ -500,20 +853,7 @@ impl Stage {
             let middle = answer.downcast_ref::<NSString>().unwrap().to_string();
             let (x, y) = middle.split_once(' ').unwrap();
             let middle = NSPoint::new(x.parse().unwrap(), y.parse().unwrap());
-            let event = |kind| {
-                NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
-                    kind,
-                    view.convertPoint_toView(middle, None),
-                    keys,
-                    0.0,
-                    window.windowNumber(),
-                    None,
-                    0,
-                    1,
-                    1.0,
-                )
-                .unwrap()
-            };
+            let event = |kind| mouse_event(kind, &view, middle, keys, &window);
             view.mouseDown(&event(NSEventType::LeftMouseDown));
             view.mouseUp(&event(NSEventType::LeftMouseUp));
         });
@@ -521,16 +861,45 @@ impl Stage {
         unsafe { web.evaluateJavaScript_completionHandler(&script, Some(&done)) };
     }
 
+    /// Clicks a button of the find bar, by its title or tooltip.
+    fn click_button(&self, name: &str) {
+        let bar = unsafe { self.field().unwrap().superview() }.unwrap();
+        let named = |button: &Retained<NSButton>| {
+            button.title().to_string() == name
+                || button.toolTip().is_some_and(|tip| tip.to_string() == name)
+        };
+        let buttons = bar.subviews();
+        let button = buttons
+            .iter()
+            .filter_map(|view| view.downcast::<NSButton>().ok())
+            .find(named)
+            .unwrap_or_else(|| panic!("no button {name}"));
+        self.click_in(&button, button.bounds());
+    }
+
+    /// Clicks in the middle of a part of a view. The clicks go to the window, which
+    /// finds the view under the mouse.
+    fn click_in(&self, view: &NSView, part: NSRect) {
+        let middle = NSPoint::new(
+            part.origin.x + part.size.width / 2.0,
+            part.origin.y + part.size.height / 2.0,
+        );
+        for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
+            let event = mouse_event(kind, view, middle, NOTHING, &self.front());
+            self.app().postEvent_atStart(&event, false);
+        }
+    }
+
     /// Presses the + button, which macOS puts in the tab bar.
     fn press_plus(&self) {
-        fn find(view: &NSView) -> Option<Retained<NSView>> {
+        fn plus(view: &NSView) -> Option<Retained<NSView>> {
             if view.isKindOfClass(class!(NSTabBarNewTabButton)) {
                 return Some(view.retain());
             }
-            view.subviews().iter().find_map(|view| find(&view))
+            view.subviews().iter().find_map(|view| plus(&view))
         }
         let page = self.front().contentView().unwrap();
-        let plus = find(&unsafe { page.superview() }.unwrap()).expect("a + button");
+        let plus = plus(&unsafe { page.superview() }.unwrap()).expect("a + button");
         let nobody = None::<&AnyObject>;
         let _: () = unsafe { msg_send![&plus, performClick: nobody] };
     }
@@ -563,6 +932,12 @@ impl Stage {
     /// Types a shortcut. Like a real one it goes to the window in front, and from
     /// there to the page, which hands it on to the menu bar.
     fn keys(&self, held: NSEventModifierFlags, characters: &str, key: u16) {
+        // As macOS has it: ⇧⌘G comes with a small g, and the G beside it.
+        let typed = if held.contains(COMMAND) {
+            NSString::from_str(&characters.to_lowercase())
+        } else {
+            NSString::from_str(characters)
+        };
         let characters = NSString::from_str(characters);
         for kind in [NSEventType::KeyDown, NSEventType::KeyUp] {
             let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
@@ -572,7 +947,7 @@ impl Stage {
                 0.0,
                 self.front().windowNumber(),
                 None,
-                &characters,
+                &typed,
                 &characters,
                 false,
                 key,
@@ -582,13 +957,31 @@ impl Stage {
         }
     }
 
+    /// Whether keys or clicks still wait to be handled. What a step brings about in
+    /// between does not count.
+    fn is_busy(&self) -> bool {
+        let events = NSEventMask::KeyDown | NSEventMask::LeftMouseDown | NSEventMask::LeftMouseUp;
+        let mode = unsafe { NSDefaultRunLoopMode };
+        self.app()
+            .nextEventMatchingMask_untilDate_inMode_dequeue(events, None, mode, false)
+            .is_some()
+    }
+
     fn tick(&self) {
         TICKS.fetch_add(1, Ordering::Relaxed);
+        if let Some(panel) = self.app().modalWindow() {
+            panel.setAlphaValue(0.0);
+        }
         let Some((name, act, check)) = STEPS.get(self.step.get()) else {
             // Closing the last tab must end the app, with success.
             if self.since.get().is_none() {
                 self.since.set(Some(Instant::now()));
                 println!("closing the last tab");
+                CLIPBOARD.with(|clipboard| {
+                    if let Some(clipboard) = clipboard.get() {
+                        let _: () = unsafe { msg_send![clipboard, releaseGlobally] };
+                    }
+                });
                 // AppKit waits until a window that closes is no longer the key one.
                 ACTIVE.set(false);
                 for window in self.windows() {
@@ -605,17 +998,21 @@ impl Stage {
             act(self);
             return;
         };
-        if check(self) {
+        if !self.is_busy() && check(self) {
             println!("ok: {name}");
             self.step.set(self.step.get() + 1);
             self.since.set(None);
             return;
         }
-        if since.elapsed() > Duration::from_secs(8) {
+        if since.elapsed() > Duration::from_secs(5) {
             println!(
-                "FAILED: {name}\n  tabs: {:?}\n  in front: {}",
+                "FAILED: {name}\n  tabs: {:?}\n  in front: {}\n  find bar: {:?}\n  \
+                 keys go to: {:?}\n  recent files: {:?}",
                 self.titles(),
-                self.front_title()
+                self.front_title(),
+                self.bar(),
+                self.front().firstResponder(),
+                self.recent_files()
             );
             for ((_, script), answer) in self
                 .answers
@@ -628,6 +1025,27 @@ impl Stage {
             exit(1);
         }
     }
+}
+
+fn mouse_event(
+    kind: NSEventType,
+    view: &NSView,
+    place: NSPoint,
+    held: NSEventModifierFlags,
+    window: &NSWindow,
+) -> Retained<NSEvent> {
+    NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        kind,
+        view.convertPoint_toView(place, None),
+        held,
+        0.0,
+        window.windowNumber(),
+        None,
+        0,
+        1,
+        1.0,
+    )
+    .unwrap()
 }
 
 /// Each tick is a timer of its own. A repeating one would stand still while the
@@ -646,7 +1064,15 @@ fn tick_soon(stage: &Rc<Stage>) {
 }
 
 fn web(window: &NSWindow) -> Option<Retained<WKWebView>> {
-    window.contentView()?.downcast().ok()
+    let content = window.contentView()?;
+    find(&content)
+}
+
+/// The first view of this kind in a view.
+fn find<T: DowncastTarget + 'static>(view: &NSView) -> Option<Retained<T>> {
+    view.subviews()
+        .iter()
+        .find_map(|view| find(&view).or_else(|| view.downcast().ok()))
 }
 
 fn picture(size: u32) -> String {
@@ -692,6 +1118,14 @@ fn write_documents(folder: &Path) {
         "# Other\n\n[back](../start.md) [gone](gone.md)\n",
     )
     .unwrap();
+    fs::write(
+        folder.join("find.md"),
+        format!(
+            "# Look for it\n\nA **ban**ana, two Bananas and Crème.\n\n{filler}\
+             <details><summary>More</summary>\n\nA hidden banana.\n\n</details>\n"
+        ),
+    )
+    .unwrap();
     fs::write(folder.join("one/README.md"), "# One\n").unwrap();
     fs::write(folder.join("two/README.md"), "# Two\n").unwrap();
     fs::write(folder.join("one/third.md"), "# Third\n").unwrap();
@@ -716,24 +1150,34 @@ fn main() {
     let folder = std::env::temp_dir().join(format!("mdreader-window-{}", std::process::id()));
     write_documents(&folder);
     let program = std::env::current_exe().unwrap();
+    let name = program.file_name().unwrap();
+    let settings = |action: &str| Command::new("defaults").arg(action).arg(name).output();
+    // Left by a run that did not get to its end.
+    let _ = settings("delete");
     let status = Command::new(&program)
         .env(FOLDER, &folder)
         .status()
         .unwrap();
+    let kept = settings("read").unwrap().stdout;
     fs::remove_dir_all(&folder).unwrap();
-    // macOS remembers for every program whether to show the tab bar.
-    let name = program.file_name().unwrap();
-    let settings = Path::new("Library/Preferences")
+    // macOS remembers for every program whether to show the tab bar, and for
+    // this one the recent files.
+    let _ = settings("delete");
+    std::thread::sleep(Duration::from_secs(1));
+    let file = Path::new("Library/Preferences")
         .join(name)
         .with_extension("plist");
-    let _ = Command::new("defaults").arg("delete").arg(name).output();
-    std::thread::sleep(Duration::from_secs(1));
-    let _ = fs::remove_file(std::env::home_dir().unwrap().join(settings));
+    let _ = fs::remove_file(std::env::home_dir().unwrap().join(file));
     if !status.success() {
         println!("FAILED: the app ended with {status}");
         exit(1);
     }
     println!("ok: the app quits with its last tab");
+    if !String::from_utf8_lossy(&kept).contains("one/third.md") {
+        println!("FAILED: the recent files are not kept for the next start");
+        exit(1);
+    }
+    println!("ok: the recent files are kept for the next start");
 }
 
 fn run_app(folder: PathBuf) {
@@ -747,13 +1191,29 @@ fn run_app(folder: PathBuf) {
         sel!(activateFileViewerSelectingURLs:),
         show_files as *const (),
     );
+    NSApplication::sharedApplication(mtm)
+        .setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     let app = NSApplication::class();
+    stand_in(app, sel!(setActivationPolicy:), keep_policy as *const ());
+    stand_in(
+        app,
+        sel!(activateIgnoringOtherApps:),
+        stay_behind as *const (),
+    );
     stand_in(app, sel!(isActive), is_active as *const ());
     stand_in(app, sel!(keyWindow), give_key_window as *const ());
     stand_in(app, sel!(mainWindow), give_main_window as *const ());
     let window = NSWindow::class();
     stand_in(window, sel!(isKeyWindow), is_key_window as *const ());
     stand_in(window, sel!(isMainWindow), is_main_window as *const ());
+    let show = stand_in(
+        window,
+        sel!(makeKeyAndOrderFront:),
+        show_unseen as *const (),
+    );
+    SHOW.with(|old| old.set(show).unwrap());
+    let pasteboard = NSPasteboard::class().metaclass();
+    stand_in(pasteboard, sel!(generalPasteboard), clipboard as *const ());
     tick_soon(&Rc::new(Stage {
         folder: folder.clone(),
         mtm,

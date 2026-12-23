@@ -6,7 +6,10 @@ use objc2::rc::Retained;
 use objc2::runtime::{ProtocolObject, Sel};
 use objc2::{MainThreadMarker, MainThreadOnly, sel};
 use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuDelegate, NSMenuItem};
-use objc2_foundation::NSString;
+use objc2_foundation::{NSInteger, NSString};
+
+use super::recent;
+use crate::address::{self, Address};
 
 const COMMAND: NSEventModifierFlags = NSEventModifierFlags::Command;
 const OPTION: NSEventModifierFlags = NSEventModifierFlags::Option;
@@ -14,11 +17,15 @@ const CONTROL: NSEventModifierFlags = NSEventModifierFlags::Control;
 const SHIFT: NSEventModifierFlags = NSEventModifierFlags::Shift;
 
 const EDIT: &str = "Edit";
+const RECENT: &str = "Open Recent";
+
+/// The tag of the Edit menu's own items; those that macOS adds have none.
+const OURS: NSInteger = 1;
 
 /// Shift and Tab together make a character of their own.
 const SHIFT_TAB: &str = "\u{19}";
 
-/// Gives the app its menu bar. The delegate gets to call `tidy`.
+/// Gives the app its menu bar. The delegate gets to call `update`.
 pub fn install(
     app: &NSApplication,
     delegate: &ProtocolObject<dyn NSMenuDelegate>,
@@ -45,23 +52,39 @@ pub fn install(
         line(),
         item(&format!("Quit {name}"), sel!(terminate:), "q"),
     ];
+    let recent = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(RECENT));
+    recent.setDelegate(Some(delegate));
+    recent.setAutoenablesItems(false);
+    let open_recent = NSMenuItem::new(mtm);
+    open_recent.setTitle(&NSString::from_str(RECENT));
+    open_recent.setSubmenu(Some(&recent));
     let file = [
         item("New Tab", sel!(newWindowForTab:), "t"),
         item("Open…", sel!(openDocument:), "o"),
+        open_recent,
         line(),
+        item("Reload", sel!(reload:), "r"),
         item("Close Tab", sel!(performClose:), "w"),
     ];
+    // Cut and Paste are for the find bar.
     let edit = [
+        item("Cut", sel!(cut:), "x"),
         item("Copy", sel!(copy:), "c"),
+        item("Paste", sel!(paste:), "v"),
         item("Select All", sel!(selectAll:), "a"),
+        line(),
+        item("Find…", sel!(showFindBar:), "f"),
+        item("Find Next", sel!(findNext:), "g"),
+        keys("Find Previous", sel!(findPrevious:), "G", COMMAND | SHIFT),
     ];
+    for item in &edit {
+        item.setTag(OURS);
+    }
     // ⌘+ also works without Shift.
     let zoom_in = item("Zoom In", sel!(zoomIn:), "=");
     zoom_in.setHidden(true);
     zoom_in.setAllowsKeyEquivalentWhenHidden(true);
     let view = [
-        item("Reload", sel!(reload:), "r"),
-        line(),
         item("Actual Size", sel!(zoomToActualSize:), "0"),
         item("Zoom In", sel!(zoomIn:), "+"),
         zoom_in,
@@ -115,23 +138,48 @@ pub fn install(
     app.setWindowsMenu(Some(&window_menu));
 }
 
-/// Takes out what macOS adds to a menu of ours that is about to open, but has no
-/// place in this app.
-pub fn tidy(menu: &NSMenu) {
+/// Brings a menu of ours that is about to open up to date.
+pub fn update(menu: &NSMenu, mtm: MainThreadMarker) {
+    match menu.title().to_string().as_str() {
+        RECENT => list_recent(menu, mtm),
+        // Not dictation, emoji and writing tools: documents are only read here.
+        EDIT => remove(menu, |item| item.tag() != OURS),
+        // The items for this that are always there are our own.
+        _ => remove(menu, |item| {
+            [sel!(selectNextTab:), sel!(selectPreviousTab:)]
+                .iter()
+                .any(|action| item.action() == Some(*action))
+        }),
+    }
+}
+
+/// Takes out what macOS adds to a menu, but has no place in this app.
+fn remove(menu: &NSMenu, unwanted: impl Fn(&NSMenuItem) -> bool) {
     for item in menu.itemArray() {
-        let action = item.action();
-        let is = |known: &[Sel]| action.is_some_and(|action| known.contains(&action));
-        let unwanted = if menu.title().to_string() == EDIT {
-            // Dictation, emoji, writing tools: documents are only read here.
-            !is(&[sel!(copy:), sel!(selectAll:)])
-        } else {
-            // The items for this that are always there are our own.
-            is(&[sel!(selectNextTab:), sel!(selectPreviousTab:)])
-        };
-        if unwanted {
+        if unwanted(&item) {
             menu.removeItem(&item);
         }
     }
+}
+
+fn list_recent(menu: &NSMenu, mtm: MainThreadMarker) {
+    menu.removeAllItems();
+    let files: Vec<Address> = recent::files().into_iter().map(Address::File).collect();
+    for (file, title) in files.iter().zip(address::titles(&files)) {
+        let Address::File(path) = file else { continue };
+        let path = NSString::from_str(&path.to_string_lossy());
+        let item = new_item(&title, sel!(openRecentFile:), "", COMMAND, mtm);
+        // SAFETY: the item may hold any object.
+        unsafe { item.setRepresentedObject(Some(&path)) };
+        item.setToolTip(Some(&path));
+        menu.addItem(&item);
+    }
+    if !files.is_empty() {
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+    }
+    let clear = new_item("Clear Menu", sel!(clearRecentFiles:), "", COMMAND, mtm);
+    clear.setEnabled(!files.is_empty());
+    menu.addItem(&clear);
 }
 
 fn new_item(

@@ -25,8 +25,16 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std",
     "NSApplication",
+    "NSBox",
+    "NSButton",
+    "NSCell",
+    "NSColor",
+    "NSControl",
     "NSEvent",
     "NSGraphics",
+    "NSImage",
+    "NSLayoutAnchor",
+    "NSLayoutConstraint",
     "NSMenu",
     "NSMenuItem",
     "NSOpenPanel",
@@ -35,6 +43,12 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSRunningApplication",
     "NSSavePanel",
     "NSScreen",
+    "NSSearchField",
+    "NSStackView",
+    "NSText",
+    "NSTextField",
+    "NSTextView",
+    "NSUserInterfaceLayout",
     "NSView",
     "NSWindow",
     "NSWindowRestoration",
@@ -58,11 +72,13 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSURL",
     "NSURLRequest",
     "NSURLResponse",
+    "NSUserDefaults",
     "objc2-core-foundation",
 ] }
 objc2-uniform-type-identifiers = { version = "0.3", default-features = false, features = ["std", "UTType"] }
 objc2-web-kit = { version = "0.3", default-features = false, features = [
     "std",
+    "WKContentWorld",
     "WKFrameInfo",
     "WKNavigation",
     "WKNavigationAction",
@@ -81,7 +97,7 @@ objc2-web-kit = { version = "0.3", default-features = false, features = [
 ] }
 
 [dev-dependencies]
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSGraphicsContext"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSGraphicsContext", "NSPasteboard"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSRunLoop", "NSTimer", "block2"] }
 
 # Opens windows, so it runs only when asked for: cargo test --test window

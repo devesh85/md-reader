@@ -5,7 +5,9 @@
 //! windows of their own and merged again. To AppKit every tab is a window.
 #![allow(unsafe_code)]
 
+mod find;
 mod menu;
+mod recent;
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::panic::catch_unwind;
@@ -14,13 +16,16 @@ use std::rc::Rc;
 
 use block2::DynBlock;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::runtime::{AnyObject, ProtocolObject, Sel};
+use objc2::{
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSBackingStoreType,
-    NSEvent, NSEventModifierFlags, NSMenu, NSMenuDelegate, NSModalResponseOK, NSOpenPanel,
-    NSScreen, NSWindow, NSWindowDelegate, NSWindowOrderingMode, NSWindowStyleMask,
-    NSWindowTabbingMode, NSWorkspace,
+    NSControl, NSControlTextEditingDelegate, NSEvent, NSEventModifierFlags, NSMenu, NSMenuDelegate,
+    NSMenuItem, NSModalResponseOK, NSOpenPanel, NSScreen, NSSearchFieldDelegate,
+    NSTextFieldDelegate, NSTextView, NSWindow, NSWindowDelegate, NSWindowOrderingMode,
+    NSWindowStyleMask, NSWindowTabbingMode, NSWorkspace,
 };
 use objc2_foundation::{
     NSArray, NSData, NSDictionary, NSHTTPURLResponse, NSNotification, NSObject, NSObjectProtocol,
@@ -33,6 +38,7 @@ use objc2_web_kit::{
     WKWebViewConfiguration, WKWebsiteDataStore, WKWindowFeatures,
 };
 
+use self::find::{FindBar, Step};
 use crate::address::{self, Address, Follow, MARKDOWN_EXTENSIONS, SCHEME};
 use crate::serve::{self, Reply};
 
@@ -49,6 +55,7 @@ pub fn run(files: Vec<PathBuf>, folder: PathBuf) {
 struct Tab {
     window: Retained<NSWindow>,
     web: Retained<WKWebView>,
+    find: FindBar,
     address: RefCell<Address>,
 }
 
@@ -57,25 +64,48 @@ struct State {
     configuration: OnceCell<Retained<WKWebViewConfiguration>>,
     /// Text size, the same in every tab; 1 is normal.
     zoom: Cell<f64>,
+    /// What was last searched for. The find bar of any tab starts with it.
+    sought: RefCell<String>,
     files: Vec<PathBuf>,
     folder: PathBuf,
 }
 
 define_class!(
-    /// The window of a tab. It offers shortcuts to the menu bar before the page
-    /// sees them, because WebKit keeps some for itself: ⌃⇥, for one.
+    /// The window of a tab, which knows the page in it.
     // SAFETY: NSWindow may be subclassed, and Window has no Drop.
     #[unsafe(super(NSWindow))]
     #[thread_kind = MainThreadOnly]
+    #[ivars = Retained<WKWebView>]
     struct Window;
 
     impl Window {
+        /// Offers shortcuts to the menu bar before the page sees them, because
+        /// WebKit keeps some for itself: ⌃⇥, for one.
         #[unsafe(method(performKeyEquivalent:))]
         fn shortcut(&self, event: &NSEvent) -> bool {
             let menu = NSApplication::sharedApplication(self.mtm()).mainMenu();
             menu.is_some_and(|menu| menu.performKeyEquivalent(event))
                 // SAFETY: the method this one replaces.
                 || unsafe { msg_send![super(self), performKeyEquivalent: event] }
+        }
+
+        /// Lets menu items for the page, such as Reload, reach it while the cursor
+        /// is in the find bar.
+        #[unsafe(method_id(supplementalTargetForAction:sender:))]
+        fn other_target(
+            &self,
+            action: Sel,
+            sender: Option<&AnyObject>,
+        ) -> Option<Retained<AnyObject>> {
+            let web = self.ivars();
+            if web.respondsToSelector(action) {
+                Some(web.clone().into())
+            } else {
+                // SAFETY: the method this one replaces.
+                unsafe {
+                    msg_send![super(self), supplementalTargetForAction: action, sender: sender]
+                }
+            }
         }
     }
 );
@@ -116,9 +146,47 @@ define_class!(
     unsafe impl NSMenuDelegate for App {
         #[unsafe(method(menuNeedsUpdate:))]
         fn opening(&self, menu: &NSMenu) {
-            menu::tidy(menu);
+            menu::update(menu, self.mtm());
         }
     }
+
+    unsafe impl NSControlTextEditingDelegate for App {
+        #[unsafe(method(controlTextDidBeginEditing:))]
+        fn starts_typing(&self, _: &NSNotification) {
+            if let Some(tab) = self.current() {
+                tab.find.take_literally();
+            }
+        }
+
+        #[unsafe(method(controlTextDidChange:))]
+        fn typed(&self, _: &NSNotification) {
+            if let Some(tab) = self.current() {
+                self.ivars().sought.replace(tab.find.text());
+                tab.find.search(Step::Nearest);
+            }
+        }
+
+        #[unsafe(method(control:textView:doCommandBySelector:))]
+        fn pressed(&self, _: &NSControl, _: &NSTextView, command: Sel) -> bool {
+            let (enter, escape) = (sel!(insertNewline:), sel!(cancelOperation:));
+            if command == enter {
+                let event = NSApplication::sharedApplication(self.mtm()).currentEvent();
+                let held =
+                    event.map_or(NSEventModifierFlags::empty(), |event| event.modifierFlags());
+                self.find(if held.contains(NSEventModifierFlags::Shift) {
+                    Step::Previous
+                } else {
+                    Step::Next
+                });
+            } else if command == escape {
+                self.close_find_bar();
+            }
+            command == enter || command == escape
+        }
+    }
+
+    unsafe impl NSTextFieldDelegate for App {}
+    unsafe impl NSSearchFieldDelegate for App {}
 
     unsafe impl WKURLSchemeHandler for App {
         #[unsafe(method(webView:startURLSchemeTask:))]
@@ -152,8 +220,21 @@ define_class!(
             // SAFETY: a plain getter.
             let address = unsafe { web.URL() }.and_then(|url| Address::parse(&text(&url)));
             if let (Some(tab), Some(address)) = (self.tab_of(web), address) {
+                if let Address::File(path) = &address
+                    && path.is_file()
+                {
+                    recent::add(path);
+                }
                 tab.address.replace(address);
                 self.name_tabs();
+            }
+        }
+
+        // The find bar stays open, and the page is a new one to it.
+        #[unsafe(method(webView:didFinishNavigation:))]
+        fn finished(&self, web: &WKWebView, _: Option<&WKNavigation>) {
+            if let Some(tab) = self.tab_of(web).filter(|tab| tab.find.is_open()) {
+                tab.find.search(Step::Stay);
             }
         }
 
@@ -192,6 +273,42 @@ define_class!(
             self.open(&self.ask_for_files());
         }
 
+        #[unsafe(method(openRecentFile:))]
+        fn open_recent(&self, item: &NSMenuItem) {
+            let path = item.representedObject();
+            if let Some(path) = path.and_then(|path| path.downcast::<NSString>().ok()) {
+                self.open(&[path.to_string().into()]);
+            }
+        }
+
+        #[unsafe(method(clearRecentFiles:))]
+        fn clear_recent(&self, _: Option<&AnyObject>) {
+            recent::clear();
+        }
+
+        #[unsafe(method(showFindBar:))]
+        fn open_find_bar(&self, _: Option<&AnyObject>) {
+            match self.current() {
+                Some(tab) if tab.find.is_open() => tab.find.focus(),
+                _ => self.find(Step::Stay),
+            }
+        }
+
+        #[unsafe(method(hideFindBar:))]
+        fn done(&self, _: Option<&AnyObject>) {
+            self.close_find_bar();
+        }
+
+        #[unsafe(method(findNext:))]
+        fn find_next(&self, _: Option<&AnyObject>) {
+            self.find(Step::Next);
+        }
+
+        #[unsafe(method(findPrevious:))]
+        fn find_previous(&self, _: Option<&AnyObject>) {
+            self.find(Step::Previous);
+        }
+
         #[unsafe(method(showPreviousTab:))]
         fn previous_tab(&self, _: Option<&AnyObject>) {
             self.move_along(-1);
@@ -225,6 +342,7 @@ impl App {
             tabs: RefCell::default(),
             configuration: OnceCell::new(),
             zoom: Cell::new(1.0),
+            sought: RefCell::default(),
             files,
             folder,
         });
@@ -310,28 +428,6 @@ impl App {
     fn add_tab(&self, beside: Option<&Tab>, url: &str) -> Rc<Tab> {
         let mtm = self.mtm();
         let frame = first_frame(mtm);
-        let style = NSWindowStyleMask::Titled
-            | NSWindowStyleMask::Closable
-            | NSWindowStyleMask::Miniaturizable
-            | NSWindowStyleMask::Resizable;
-        // SAFETY: NSWindow's init. The window is not released when closed, because
-        // `Tab` owns it.
-        let window = unsafe {
-            let window: Retained<Window> = msg_send![
-                super(Window::alloc(mtm).set_ivars(())),
-                initWithContentRect: frame,
-                styleMask: style,
-                backing: NSBackingStoreType::Buffered,
-                defer: false,
-            ];
-            window.setReleasedWhenClosed(false);
-            window.into_super()
-        };
-        window.setContentMinSize(NSSize::new(320.0, 240.0));
-        window.setTabbingMode(NSWindowTabbingMode::Preferred);
-        window.setRestorable(false);
-        window.setDelegate(Some(ProtocolObject::from_ref(self)));
-
         // SAFETY: the web view keeps weak references to its delegates.
         let web = unsafe {
             let web = WKWebView::initWithFrame_configuration(
@@ -345,13 +441,37 @@ impl App {
             web.setPageZoom(self.ivars().zoom.get());
             web
         };
-        window.setContentView(Some(&web));
+        let find = FindBar::new(&web, ProtocolObject::from_ref(self), mtm);
+
+        let style = NSWindowStyleMask::Titled
+            | NSWindowStyleMask::Closable
+            | NSWindowStyleMask::Miniaturizable
+            | NSWindowStyleMask::Resizable;
+        // SAFETY: NSWindow's init. The window is not released when closed, because
+        // `Tab` owns it.
+        let window = unsafe {
+            let window: Retained<Window> = msg_send![
+                super(Window::alloc(mtm).set_ivars(web.clone())),
+                initWithContentRect: frame,
+                styleMask: style,
+                backing: NSBackingStoreType::Buffered,
+                defer: false,
+            ];
+            window.setReleasedWhenClosed(false);
+            window.into_super()
+        };
+        window.setContentMinSize(NSSize::new(320.0, 240.0));
+        window.setTabbingMode(NSWindowTabbingMode::Preferred);
+        window.setRestorable(false);
+        window.setDelegate(Some(ProtocolObject::from_ref(self)));
+        window.setContentView(Some(&find.view));
         // So that keys scroll the page and menu items reach the web view.
         window.makeFirstResponder(Some(&web));
 
         let tab = Rc::new(Tab {
             window,
             web,
+            find,
             address: RefCell::new(Address::Blank),
         });
         self.ivars().tabs.borrow_mut().push(tab.clone());
@@ -526,6 +646,22 @@ impl App {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Searches the page in front, in its find bar.
+    fn find(&self, step: Step) {
+        if let Some(tab) = self.current() {
+            if !tab.find.is_open() {
+                tab.find.open(&self.ivars().sought.borrow());
+            }
+            tab.find.search(step);
+        }
+    }
+
+    fn close_find_bar(&self) {
+        if let Some(tab) = self.current() {
+            tab.find.close();
+        }
     }
 
     fn zoom(&self, zoom: f64) {

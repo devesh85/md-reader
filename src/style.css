@@ -142,6 +142,11 @@ tr:nth-child(2n) { background: var(--shade); }
 
 summary { cursor: default; }
 
+/* What a search found (see find.js) */
+
+::highlight(found) { background: #ffd33d; color: #1f2328; }
+::highlight(current) { background: #ff8c1a; color: #1f2328; }
+
 /* Colours in code. The hl- classes are the parts of Sublime Text's scopes. */
 
 .hl-comment { color: var(--muted); }
